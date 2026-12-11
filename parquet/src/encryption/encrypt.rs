@@ -16,6 +16,48 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Parquet Modular Encryption limits each key to 2^32 module encryptions per file.
+const MAX_ENCRYPTION_INVOCATIONS: u64 = 1 << 32;
+
+#[derive(Debug)]
+struct LimitedBlockEncryptor {
+    inner: RingGcmBlockEncryptor,
+    invocations: Arc<AtomicU64>,
+}
+
+impl LimitedBlockEncryptor {
+    fn new(key: &[u8], invocations: Arc<AtomicU64>) -> Result<Self> {
+        Ok(Self {
+            inner: RingGcmBlockEncryptor::new(key)?,
+            invocations,
+        })
+    }
+}
+
+impl BlockEncryptor for LimitedBlockEncryptor {
+    fn encrypt(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        // Reserve before encryption, including failed attempts. Only the count is shared,
+        // so no ordering of other memory accesses is needed.
+        let mut count = self.invocations.load(Ordering::Relaxed);
+        loop {
+            if count >= MAX_ENCRYPTION_INVOCATIONS {
+                return Err(general_err!("Encryption invocation limit exceeded for key"));
+            }
+            match self.invocations.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => count = current,
+            }
+        }
+        self.inner.encrypt(plaintext, aad)
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct EncryptionKey {
@@ -295,6 +337,8 @@ pub(crate) struct FileEncryptor {
     properties: Arc<FileEncryptionProperties>,
     aad_file_unique: Vec<u8>,
     file_aad: Vec<u8>,
+    footer_invocations: Arc<AtomicU64>,
+    column_invocations: HashMap<String, Arc<AtomicU64>>,
 }
 
 impl FileEncryptor {
@@ -309,10 +353,27 @@ impl FileEncryptor {
             Some(aad_prefix) => [aad_prefix.clone(), aad_file_unique.clone()].concat(),
         };
 
+        let footer_invocations = Arc::new(AtomicU64::new(0));
+        // Key metadata and column names do not distinguish identical key material.
+        let mut invocations_by_key = HashMap::from([(
+            properties.footer_key.key.as_slice(),
+            Arc::clone(&footer_invocations),
+        )]);
+        let column_invocations = properties
+            .column_keys
+            .iter()
+            .map(|(name, key)| {
+                let invocations = invocations_by_key.entry(key.key.as_slice()).or_default();
+                (name.clone(), Arc::clone(invocations))
+            })
+            .collect();
+
         Ok(Self {
             properties,
             aad_file_unique,
             file_aad,
+            footer_invocations,
+            column_invocations,
         })
     }
 
@@ -346,8 +407,9 @@ impl FileEncryptor {
 
     /// Get the BlockEncryptor for the footer
     pub(crate) fn get_footer_encryptor(&self) -> Result<Box<dyn BlockEncryptor>> {
-        Ok(Box::new(RingGcmBlockEncryptor::new(
+        Ok(Box::new(LimitedBlockEncryptor::new(
             &self.properties.footer_key.key,
+            Arc::clone(&self.footer_invocations),
         )?))
     }
 
@@ -362,7 +424,10 @@ impl FileEncryptor {
         }
         match self.properties.column_keys.get(column_path) {
             None => Err(general_err!("Column '{}' is not encrypted", column_path)),
-            Some(column_key) => Ok(Box::new(RingGcmBlockEncryptor::new(column_key.key())?)),
+            Some(column_key) => Ok(Box::new(LimitedBlockEncryptor::new(
+                column_key.key(),
+                Arc::clone(&self.column_invocations[column_path]),
+            )?)),
         }
     }
 }
@@ -441,7 +506,221 @@ pub(crate) fn get_column_crypto_metadata(
 
 #[cfg(test)]
 mod tests {
-    use super::FileEncryptionProperties;
+    use super::*;
+    use crate::encryption::ciphers::{BlockDecryptor, RingGcmBlockDecryptor};
+
+    const LIMIT_ERROR: &str = "Parquet error: Encryption invocation limit exceeded for key";
+
+    #[test]
+    fn test_encryption_invocation_limit() {
+        for key_len in [16, 32] {
+            let key = vec![1; key_len];
+            let properties = FileEncryptionProperties::builder(key.clone())
+                .build()
+                .unwrap();
+            let file = FileEncryptor::new(Arc::clone(&properties)).unwrap();
+            file.footer_invocations
+                .store(MAX_ENCRYPTION_INVOCATIONS - 2, Ordering::Relaxed);
+            let mut footer = file.get_footer_encryptor().unwrap();
+            let mut column = file.get_column_encryptor("column").unwrap();
+            let decryptor = RingGcmBlockDecryptor::new(&key).unwrap();
+
+            for encryptor in [&mut footer, &mut column] {
+                let ciphertext = encryptor.encrypt(b"data", b"aad").unwrap();
+                assert_eq!(decryptor.decrypt(&ciphertext, b"aad").unwrap(), b"data");
+            }
+            for mut encryptor in [footer, column, file.get_footer_encryptor().unwrap()] {
+                for _ in 0..2 {
+                    assert_eq!(
+                        encryptor.encrypt(b"data", b"aad").unwrap_err().to_string(),
+                        LIMIT_ERROR
+                    );
+                }
+            }
+            assert_eq!(
+                file.footer_invocations.load(Ordering::Relaxed),
+                MAX_ENCRYPTION_INVOCATIONS
+            );
+
+            // Reusing immutable properties for another file starts a separate local budget.
+            let other_file = FileEncryptor::new(properties).unwrap();
+            other_file
+                .get_footer_encryptor()
+                .unwrap()
+                .encrypt(b"data", b"aad")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_encryption_invocation_limit_shared_keys() {
+        let properties = FileEncryptionProperties::builder(vec![1; 16])
+            .with_footer_key_metadata(b"footer".to_vec())
+            .with_column_key_and_metadata("a", vec![1; 16], b"column".to_vec())
+            .with_column_key_and_metadata("b", vec![2; 16], b"first".to_vec())
+            .with_column_key_and_metadata("c", vec![2; 16], b"second".to_vec())
+            .with_column_key("d", vec![3; 16])
+            .build()
+            .unwrap();
+        let file = FileEncryptor::new(properties).unwrap();
+        file.footer_invocations
+            .store(MAX_ENCRYPTION_INVOCATIONS - 1, Ordering::Relaxed);
+        file.column_invocations["b"].store(MAX_ENCRYPTION_INVOCATIONS - 1, Ordering::Relaxed);
+
+        for (column, key) in [("a", vec![1; 16]), ("b", vec![2; 16]), ("d", vec![3; 16])] {
+            let ciphertext = file
+                .get_column_encryptor(column)
+                .unwrap()
+                .encrypt(b"data", b"aad")
+                .unwrap();
+            let decryptor = RingGcmBlockDecryptor::new(&key).unwrap();
+            assert_eq!(decryptor.decrypt(&ciphertext, b"aad").unwrap(), b"data");
+        }
+        for mut encryptor in [
+            file.get_footer_encryptor().unwrap(),
+            file.get_column_encryptor("c").unwrap(),
+        ] {
+            assert_eq!(
+                encryptor.encrypt(b"data", b"aad").unwrap_err().to_string(),
+                LIMIT_ERROR
+            );
+        }
+        assert_eq!(
+            file.get_column_encryptor("plain").unwrap_err().to_string(),
+            "Parquet error: Column 'plain' is not encrypted"
+        );
+    }
+
+    #[test]
+    fn test_encryption_invocation_limit_concurrent() {
+        let properties = FileEncryptionProperties::builder(vec![1; 16])
+            .build()
+            .unwrap();
+        let file = FileEncryptor::new(properties).unwrap();
+        file.footer_invocations
+            .store(MAX_ENCRYPTION_INVOCATIONS - 3, Ordering::Relaxed);
+        let barrier = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let barrier = &barrier;
+                    let mut encryptor = file.get_column_encryptor("column").unwrap();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        encryptor.encrypt(b"data", b"aad")
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3);
+        let decryptor = RingGcmBlockDecryptor::new(&[1; 16]).unwrap();
+        for result in results {
+            match result {
+                Ok(ciphertext) => {
+                    assert_eq!(decryptor.decrypt(&ciphertext, b"aad").unwrap(), b"data")
+                }
+                Err(error) => assert_eq!(error.to_string(), LIMIT_ERROR),
+            }
+        }
+        assert_eq!(
+            file.footer_invocations.load(Ordering::Relaxed),
+            MAX_ENCRYPTION_INVOCATIONS
+        );
+    }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn test_writer_encryption_invocation_limit() {
+        use crate::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+        use crate::data_type::Int32Type;
+        use crate::encryption::decrypt::FileDecryptionProperties;
+        use crate::file::metadata::PageIndexPolicy;
+        use crate::file::properties::{EnabledStatistics, WriterProperties};
+        use crate::file::writer::SerializedFileWriter;
+        use crate::schema::parser::parse_message_type;
+        use arrow_array::Int32Array;
+        use bytes::Bytes;
+
+        let key = vec![1; 16];
+        let schema = Arc::new(parse_message_type("message test { REQUIRED INT32 a; }").unwrap());
+        for plaintext_footer in [false, true] {
+            for dictionary in [false, true] {
+                // Data/header, both indexes, column metadata and footer; optionally a dictionary/header.
+                let invocations = if dictionary { 8 } else { 6 };
+                for remaining in 0..=invocations {
+                    let encryption = FileEncryptionProperties::builder(key.clone())
+                        .with_column_key("a", key.clone())
+                        .with_plaintext_footer(plaintext_footer)
+                        .build()
+                        .unwrap();
+                    let properties = Arc::new(
+                        WriterProperties::builder()
+                            .with_file_encryption_properties(encryption)
+                            .set_dictionary_enabled(dictionary)
+                            .set_statistics_enabled(EnabledStatistics::Page)
+                            .build(),
+                    );
+                    let mut buffer = Vec::new();
+                    let mut writer =
+                        SerializedFileWriter::new(&mut buffer, Arc::clone(&schema), properties)
+                            .unwrap();
+                    let file = writer.file_encryptor().unwrap();
+                    file.footer_invocations
+                        .store(MAX_ENCRYPTION_INVOCATIONS - remaining, Ordering::Relaxed);
+                    let result = (|| -> Result<()> {
+                        let mut row_group = writer.next_row_group()?;
+                        let mut column = row_group.next_column()?.unwrap();
+                        column
+                            .typed::<Int32Type>()
+                            .write_batch(&[1, 2, 3], None, None)?;
+                        column.close()?;
+                        row_group.close()?;
+                        writer.close()?;
+                        Ok(())
+                    })();
+                    assert_eq!(
+                        file.footer_invocations.load(Ordering::Relaxed),
+                        MAX_ENCRYPTION_INVOCATIONS
+                    );
+                    if remaining < invocations {
+                        assert_eq!(result.unwrap_err().to_string(), LIMIT_ERROR);
+                        continue;
+                    }
+                    result.unwrap();
+                    let decryption = FileDecryptionProperties::builder(key.clone())
+                        .with_column_key("a", key.clone())
+                        .build()
+                        .unwrap();
+                    let options = ArrowReaderOptions::new()
+                        .with_file_decryption_properties(decryption)
+                        .with_page_index_policy(PageIndexPolicy::Required);
+                    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                        Bytes::from(buffer),
+                        options,
+                    )
+                    .unwrap();
+                    let batches = builder
+                        .build()
+                        .unwrap()
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .unwrap();
+                    assert_eq!(batches.len(), 1);
+                    assert_eq!(
+                        batches[0]
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap(),
+                        &Int32Array::from(vec![1, 2, 3])
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_column_key_metadata_preserves_associations() {
